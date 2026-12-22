@@ -1,0 +1,741 @@
+﻿package ru.evgeniy.antiskuf
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.roundToInt
+
+private val Orange = Color(0xFFFF9B54)
+private val Background = Color(0xFF11151C)
+private val CardColor = Color(0xFF202733)
+private val Mint = Color(0xFF91DFC4)
+private val DarkText = Color(0xFF2A1405)
+private val Danger = Color(0xFFFF8A80)
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            MaterialTheme(
+                colorScheme = darkColorScheme(
+                    primary = Orange,
+                    onPrimary = DarkText,
+                    secondary = Mint,
+                    background = Background,
+                    surface = CardColor
+                )
+            ) {
+                val st by WorkoutEngine.state.collectAsState()
+                var keepScreen by remember { mutableStateOf(AppSettings.keepScreen(this@MainActivity)) }
+                val active = st.status == WorkoutStatus.ACTIVE
+
+                LaunchedEffect(active, keepScreen) {
+                    if (active && keepScreen) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+                // Плавное обновление цифр, пока приложение открыто. Основной отсчёт ведёт сервис.
+                LaunchedEffect(active) {
+                    while (active) {
+                        WorkoutEngine.tick()
+                        delay(250)
+                    }
+                }
+
+                AntiSkufApp(st, keepScreen) {
+                    keepScreen = it
+                    AppSettings.setKeepScreen(this@MainActivity, it)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AntiSkufApp(st: WorkoutState, keepScreen: Boolean, onKeepScreen: (Boolean) -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var page by rememberSaveable { mutableStateOf("home") }
+    var mode by rememberSaveable { mutableStateOf(modes[2]) }
+    var level by rememberSaveable { mutableStateOf(levels[0]) }
+    var minutes by rememberSaveable { mutableIntStateOf(20) }
+    var safety by rememberSaveable { mutableStateOf(false) }
+    var sound by remember { mutableStateOf(AppSettings.sound(context)) }
+    var vibration by remember { mutableStateOf(AppSettings.vibration(context)) }
+    var confirmStop by remember { mutableStateOf(false) }
+
+    var city by rememberSaveable { mutableStateOf(AppSettings.city(context)) }
+    var weather by remember { mutableStateOf<WeatherNow?>(null) }
+    var weatherError by remember { mutableStateOf<String?>(null) }
+    var weatherLoading by remember { mutableStateOf(false) }
+
+    fun loadWeather() {
+        if (city.isBlank() || weatherLoading) return
+        weatherLoading = true
+        weatherError = null
+        scope.launch {
+            try {
+                weather = WeatherApi.load(city)
+                AppSettings.setCity(context, city)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                weatherError = "Не удалось получить погоду. Проверьте интернет и название города."
+            } finally {
+                weatherLoading = false
+            }
+        }
+    }
+    LaunchedEffect(Unit) { if (city.isNotBlank() && weather == null) loadWeather() }
+
+    val advice = weather?.let { advise(it, mode) }
+    val wetBars = advice?.wetBars == true
+    val plan = remember(mode, level, minutes, wetBars) { makePlan(mode, level, minutes, wetBars) }
+    val historyVersion by HistoryStore.changes.collectAsState()
+    val history = remember(historyVersion) { HistoryStore.all(context) }
+    val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    val screen = when {
+        st.status == WorkoutStatus.ACTIVE -> if (page == "replace") "replace" else "workout"
+        st.status == WorkoutStatus.FINISHED || st.status == WorkoutStatus.STOPPED -> "done"
+        page in listOf("home", "preview", "library", "progress") -> page
+        else -> "home"
+    }
+
+    fun startWorkout() {
+        WorkoutEngine.start(mode, level, minutes, plan)
+        ContextCompat.startForegroundService(context, Intent(context, WorkoutService::class.java))
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        page = "workout"
+    }
+
+    Scaffold(
+        containerColor = Background,
+        bottomBar = {
+            if (screen in listOf("home", "preview", "library", "progress")) {
+                NavigationBar(containerColor = CardColor) {
+                    NavigationBarItem(
+                        selected = screen == "home" || screen == "preview",
+                        onClick = { page = "home" },
+                        icon = { Text("◉", fontSize = 20.sp) },
+                        label = { Text("Тренировка") }
+                    )
+                    NavigationBarItem(
+                        selected = screen == "library",
+                        onClick = { page = "library" },
+                        icon = { Text("≡", fontSize = 20.sp) },
+                        label = { Text("Техника") }
+                    )
+                    NavigationBarItem(
+                        selected = screen == "progress",
+                        onClick = { page = "progress" },
+                        icon = { Text("✓", fontSize = 20.sp) },
+                        label = { Text("Дневник") }
+                    )
+                }
+            }
+        }
+    ) { padding ->
+        key(screen) {
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Text("АНТИ СКУФ", fontSize = 29.sp, fontWeight = FontWeight.Black, color = Orange)
+
+                when (screen) {
+                    "home" -> {
+                        Text("40+ · улица · в своём темпе", color = Mint)
+                        Panel {
+                            Text("Паспорт не тренируется. Ты можешь.", fontSize = 23.sp, fontWeight = FontWeight.Bold)
+                            Illustration("dir_run", "run", "Движение начинается с первого шага")
+                        }
+
+                        WeatherPanel(
+                            city = city,
+                            onCity = { city = it },
+                            loading = weatherLoading,
+                            error = weatherError,
+                            weather = weather,
+                            advice = advice,
+                            minutes = minutes,
+                            onLoad = { loadWeather() },
+                            onShorten = { minutes = 45 }
+                        )
+
+                        SectionTitle("Направление")
+                        modes.chunked(2).forEach { row ->
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                row.forEach { option ->
+                                    Choice(option, mode == option, Modifier.weight(1f)) { mode = option }
+                                }
+                            }
+                        }
+
+                        SectionTitle("Уровень подготовки")
+                        levels.forEach { option ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                RadioButton(selected = level == option, onClick = { level = option })
+                                Text(option)
+                            }
+                        }
+
+                        Panel {
+                            Text("$minutes мин", fontSize = 34.sp, fontWeight = FontWeight.Bold, color = Orange)
+                            Slider(
+                                value = minutes.toFloat(),
+                                onValueChange = { minutes = ((it / 5f).roundToInt() * 5).coerceIn(10, 120) },
+                                valueRange = 10f..120f,
+                                steps = 21
+                            )
+                            Text("Разминка, отдых и заминка входят в это время. Два часа можно, но не обязательно.")
+                        }
+
+                        Panel {
+                            Text("Сигналы", fontSize = 19.sp, color = Orange)
+                            SettingSwitch("Звук смены этапа", sound) { sound = it; AppSettings.setSound(context, it) }
+                            SettingSwitch("Вибрация", vibration) { vibration = it; AppSettings.setVibration(context, it) }
+                            SettingSwitch("Не гасить экран во время тренировки", keepScreen, onKeepScreen)
+                        }
+
+                        Panel {
+                            Text("Перед стартом", fontSize = 19.sp, color = Orange)
+                            Text("Оцените самочувствие и погоду за окном. Проверьте, что турник и брусья устойчивы и не скользкие.")
+                            Text("При боли в груди, головокружении или необычной одышке остановитесь. При выраженных симптомах вызывайте скорую. При хронических заболеваниях и после долгого перерыва обсудите нагрузку с врачом.")
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(checked = safety, onCheckedChange = { safety = it })
+                                Text("Самочувствие и условия позволяют начать", Modifier.weight(1f))
+                            }
+                        }
+
+                        Button(
+                            onClick = { page = "preview" },
+                            enabled = safety,
+                            modifier = Modifier.fillMaxWidth().height(58.dp),
+                            shape = RoundedCornerShape(18.dp)
+                        ) { Text("Посмотреть тренировку", fontSize = 18.sp) }
+
+                        Text("Проект Ямщикова Евгения", color = Color.Gray, fontSize = 13.sp)
+                    }
+
+                    "preview" -> {
+                        Text("$mode · $minutes мин", fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                        Text("Уровень: $level", color = Mint)
+                        if (advice?.risk == WeatherRisk.DANGER) {
+                            Text("Погода опасная. Лучше перенести занятие.", color = Danger, fontWeight = FontWeight.Bold)
+                        }
+                        if (wetBars && plan.any { it.exercise == spareExercise }) {
+                            Text("Перекладины мокрые, тяга заменена шагами на месте.", color = Mint)
+                        }
+                        val workSec = plan.filter { it.kind == StepKind.WORK }.sumOf { it.seconds }
+                        val restSec = plan.filter { it.kind == StepKind.REST }.sumOf { it.seconds }
+                        if (workSec > 0) Text("Силовая работа ${clock(workSec)}, отдых между подходами ${clock(restSec)}.")
+                        Text("Не работайте до отказа. Таймер задаёт окно времени, а не обязанность терпеть.")
+                        plan.forEachIndexed { i, step ->
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .background(CardColor, RoundedCornerShape(16.dp))
+                                    .padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("${i + 1}", color = Mint, modifier = Modifier.width(34.dp))
+                                Text(step.name, Modifier.weight(1f))
+                                Text(clock(step.seconds), color = Orange)
+                            }
+                        }
+                        Button(
+                            onClick = { startWorkout() },
+                            modifier = Modifier.fillMaxWidth().height(58.dp),
+                            shape = RoundedCornerShape(18.dp)
+                        ) { Text("Начать", fontSize = 18.sp) }
+                        OutlinedButton(onClick = { page = "home" }, modifier = Modifier.fillMaxWidth()) {
+                            Text("Изменить параметры")
+                        }
+                    }
+
+                    "workout" -> WorkoutScreen(
+                        st = st,
+                        onReplace = { WorkoutEngine.pause(); page = "replace" },
+                        onStop = { WorkoutEngine.pause(); confirmStop = true }
+                    )
+
+                    "replace" -> ReplaceScreen(st, wetBars) { page = "workout" }
+
+                    "done" -> DoneScreen(st, history) {
+                        WorkoutEngine.reset()
+                        safety = false
+                        page = "home"
+                    }
+
+                    "library" -> {
+                        Text("Техника без суеты", fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                        Text("Картинки показывают общее положение тела. Подтягивания и брусья не назначаются новичкам автоматически, их можно выбрать через замену упражнения.")
+                        exercises.forEach { ex -> Panel { ExerciseInfo(ex) } }
+                    }
+
+                    "progress" -> ProgressScreen(history)
+                }
+            }
+        }
+    }
+
+    if (confirmStop) {
+        AlertDialog(
+            onDismissRequest = { confirmStop = false },
+            title = { Text("Закончить занятие?") },
+            text = { Text("Если самочувствие позволяет, завершите спокойной ходьбой. При тревожных симптомах остановитесь и обратитесь за помощью.") },
+            confirmButton = {
+                TextButton(onClick = { confirmStop = false; WorkoutEngine.stop() }) { Text("Закончить") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmStop = false }) { Text("Вернуться на паузу") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun WeatherPanel(
+    city: String,
+    onCity: (String) -> Unit,
+    loading: Boolean,
+    error: String?,
+    weather: WeatherNow?,
+    advice: WeatherAdvice?,
+    minutes: Int,
+    onLoad: () -> Unit,
+    onShorten: () -> Unit
+) {
+    Panel {
+        Text("Погода", fontSize = 19.sp, color = Orange)
+        OutlinedTextField(
+            value = city,
+            onValueChange = onCity,
+            label = { Text("Город") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Button(onClick = onLoad, enabled = !loading && city.isNotBlank(), modifier = Modifier.fillMaxWidth()) {
+            Text(if (loading) "Загружаем..." else "Узнать погоду")
+        }
+        if (error != null) Text(error, color = Danger)
+        if (weather != null) {
+            Text(
+                "${weather.city}. ${weatherText(weather.code)}, ${weather.temperature.roundToInt()}°, ощущается как ${weather.feelsLike.roundToInt()}°",
+                fontSize = 17.sp
+            )
+            Text("Ветер ${weather.wind.roundToInt()} м/с, порывы до ${weather.gusts.roundToInt()} м/с", color = Color.LightGray)
+        }
+        if (advice != null) {
+            Text(
+                advice.title,
+                fontWeight = FontWeight.Bold,
+                color = when (advice.risk) {
+                    WeatherRisk.DANGER -> Danger
+                    WeatherRisk.CAUTION -> Orange
+                    WeatherRisk.OK -> Mint
+                }
+            )
+            advice.notes.forEach { Text("• $it") }
+            if (advice.shorten && minutes > 45) {
+                OutlinedButton(onClick = onShorten, modifier = Modifier.fillMaxWidth()) {
+                    Text("Сократить до 45 минут")
+                }
+            }
+        }
+        Text("Данные Open-Meteo. Прогноз – ориентир, смотрите на реальные условия.", fontSize = 12.sp, color = Color.Gray)
+    }
+}
+
+@Composable
+private fun WorkoutScreen(st: WorkoutState, onReplace: () -> Unit, onStop: () -> Unit) {
+    val step = st.step ?: return
+    val next = st.plan.getOrNull(st.index + 1)
+    val isRest = step.kind == StepKind.REST
+    val accent = if (isRest) Mint else Orange
+    val stepProgress = if (step.seconds > 0) (1f - st.remainingMs / (step.seconds * 1000f)).coerceIn(0f, 1f) else 0f
+
+    Text("Этап ${st.index + 1} из ${st.plan.size} · всего ${clock(st.activeSeconds)}", color = Mint)
+    LinearProgressIndicator(
+        progress = { ((st.index + stepProgress) / st.plan.size).coerceIn(0f, 1f) },
+        modifier = Modifier.fillMaxWidth().height(8.dp),
+        color = Orange,
+        trackColor = CardColor
+    )
+    Text(step.name, fontSize = 25.sp, fontWeight = FontWeight.Bold)
+
+    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        CircularProgressIndicator(
+            progress = { stepProgress },
+            modifier = Modifier.size(230.dp),
+            color = accent,
+            strokeWidth = 12.dp,
+            trackColor = CardColor
+        )
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                when (step.kind) {
+                    StepKind.REST -> "ОТДЫХ"
+                    StepKind.WORK -> "ПОДХОД"
+                    else -> "ОСТАЛОСЬ"
+                },
+                color = accent,
+                fontSize = 14.sp
+            )
+            Text(clock(st.remainingSeconds), fontSize = 58.sp, fontWeight = FontWeight.Bold)
+            if (!st.running) Text("ПАУЗА", color = Mint)
+        }
+    }
+
+    if (next != null) Text("Дальше: ${next.name} · ${clock(next.seconds)}", color = Color.LightGray)
+
+    val ex = step.exercise
+    if (ex != null) {
+        Panel { ExerciseInfo(ex) }
+        OutlinedButton(onClick = onReplace, modifier = Modifier.fillMaxWidth()) { Text("Заменить упражнение") }
+    } else {
+        Panel {
+            val caption = if (isRest) "Отдыхаем по плану. Диван пока не вызываем." else "Темп должен оставаться комфортным"
+            when (step.kind) {
+                StepKind.SKI -> Illustration("dir_ski", "ski", caption)
+                StepKind.RUN, StepKind.WALK -> Illustration("dir_run", "run", caption)
+                else -> Pose("stand", caption)
+            }
+            Text(
+                when (step.kind) {
+                    StepKind.REST -> "Расслабьте руки и спокойно подышите. Если нужно, продлите отдых или завершите занятие."
+                    StepKind.WARM -> "Ходите в удобном темпе. Плавно вращайте плечами, сгибайте колени и голеностопы без боли."
+                    StepKind.COOL -> "Постепенно снижайте темп, дыхание должно успокоиться. Растяжку делайте мягко, без боли."
+                    StepKind.SKI -> "Колени слегка согнуты, плечи расслаблены. Выбирайте знакомую безопасную трассу. Технику хода лучше поставить с тренером."
+                    else -> "Смотрите вперёд, плечи расслаблены, шаг не удлиняйте насильно. Если трудно говорить короткими фразами, снизьте темп или перейдите на ходьбу."
+                }
+            )
+        }
+    }
+
+    Button(
+        onClick = { WorkoutEngine.toggle() },
+        modifier = Modifier.fillMaxWidth().height(58.dp),
+        shape = RoundedCornerShape(18.dp)
+    ) { Text(if (st.running) "Пауза" else "Продолжить", fontSize = 18.sp) }
+
+    OutlinedButton(onClick = { WorkoutEngine.next() }, modifier = Modifier.fillMaxWidth().height(52.dp)) {
+        Text(
+            when (step.kind) {
+                StepKind.WORK -> "Завершить подход"
+                StepKind.REST -> "Пропустить отдых"
+                else -> "Следующий этап"
+            }
+        )
+    }
+    if (isRest) {
+        OutlinedButton(onClick = { WorkoutEngine.addTime(30) }, modifier = Modifier.fillMaxWidth()) {
+            Text("Добавить 30 секунд отдыха")
+        }
+    }
+    TextButton(onClick = onStop, modifier = Modifier.fillMaxWidth()) { Text("Закончить тренировку раньше") }
+}
+
+@Composable
+private fun ReplaceScreen(st: WorkoutState, wetBars: Boolean, onDone: () -> Unit) {
+    val step = st.step ?: return
+    Text("Выберите замену", fontSize = 24.sp, fontWeight = FontWeight.Bold)
+    Text("Время подхода сохранится. Таймер на паузе, после выбора нажмите \"Продолжить\".")
+    exercises.forEach { ex ->
+        OutlinedButton(
+            onClick = {
+                WorkoutEngine.replaceCurrent(step.copy(name = ex.name, kind = StepKind.WORK, exercise = ex))
+                onDone()
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(Modifier.fillMaxWidth()) {
+                Text(ex.name)
+                if (ex.advanced) Text("Только для подготовленных", fontSize = 12.sp, color = Mint)
+                if (wetBars && ex.usesBar) Text("Сейчас перекладина может быть скользкой", fontSize = 12.sp, color = Danger)
+            }
+        }
+    }
+    OutlinedButton(
+        onClick = {
+            WorkoutEngine.replaceCurrent(step.copy(name = "Ходьба вместо упражнения", kind = StepKind.WALK, exercise = null))
+            onDone()
+        },
+        modifier = Modifier.fillMaxWidth()
+    ) { Text("Заменить ходьбой") }
+    TextButton(onClick = onDone) { Text("Назад") }
+}
+
+@Composable
+private fun DoneScreen(st: WorkoutState, history: List<WorkoutRecord>, onHome: () -> Unit) {
+    val context = LocalContext.current
+    val finished = st.status == WorkoutStatus.FINISHED
+    val record = history.firstOrNull { it.id == st.recordId }
+
+    // Запасной вариант, если сервис не успел сохранить занятие.
+    LaunchedEffect(st.status) {
+        delay(1500)
+        WorkoutEngine.saveIfNeeded(context)
+    }
+
+    Panel {
+        Text(
+            if (finished) "Готово. Диван заслужен." else "Тренировка остановлена",
+            fontSize = 28.sp,
+            fontWeight = FontWeight.Bold,
+            color = Orange
+        )
+        Text(
+            if (finished) "План выполнен. Теперь вода, еда и сон делают свою часть работы."
+            else "Остановиться вовремя тоже навык. Вернёмся, когда будут силы."
+        )
+        Text("Активное время: ${clock(st.activeSeconds)}", color = Mint)
+    }
+
+    when {
+        st.recordId == 0L -> Text("Сохраняем в дневник...")
+        st.recordId < 0L -> Text("Занятие короче минуты, в дневник не записано.")
+        else -> {
+            SectionTitle("Как самочувствие?")
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                feelings.forEachIndexed { i, label ->
+                    Choice(label, record?.feeling == i + 1, Modifier.weight(1f)) {
+                        HistoryStore.setFeeling(context, st.recordId, i + 1)
+                    }
+                }
+            }
+        }
+    }
+
+    Button(
+        onClick = onHome,
+        modifier = Modifier.fillMaxWidth().height(56.dp),
+        shape = RoundedCornerShape(18.dp)
+    ) { Text("На главную") }
+}
+
+@Composable
+private fun ProgressScreen(history: List<WorkoutRecord>) {
+    val weekAgo = System.currentTimeMillis() - 7L * 24 * 60 * 60 * 1000
+    val format = remember { SimpleDateFormat("d MMMM yyyy, HH:mm", Locale.forLanguageTag("ru")) }
+
+    Text("Дневник", fontSize = 24.sp, fontWeight = FontWeight.Bold)
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        StatCard("${history.count { it.completed }}", "выполнено", Modifier.weight(1f))
+        StatCard("${history.count { it.date >= weekAgo }}", "за 7 дней", Modifier.weight(1f))
+        StatCard("${history.sumOf { it.activeSeconds } / 60}", "минут", Modifier.weight(1f))
+    }
+    Text("Сравниваем себя с собой, а не с соседом по турнику.", color = Mint)
+
+    if (history.isEmpty()) {
+        Panel { Text("Пока пусто. Первая запись появится после тренировки длиннее минуты.") }
+    }
+    history.forEach { r ->
+        Panel {
+            Text(format.format(Date(r.date)), color = Mint, fontSize = 13.sp)
+            Text("${r.mode} · ${r.level}", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+            Text("Активно ${clock(r.activeSeconds)} из ${r.plannedMinutes} мин")
+            Text(
+                if (r.completed) "Выполнено полностью" else "Завершено раньше",
+                color = if (r.completed) Orange else Color.LightGray
+            )
+            if (r.feeling in 1..feelings.size) Text("Самочувствие: ${feelings[r.feeling - 1].lowercase()}")
+        }
+    }
+}
+
+@Composable
+private fun Panel(content: @Composable ColumnScope.() -> Unit) {
+    Surface(shape = RoundedCornerShape(24.dp), color = CardColor, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
+    }
+}
+
+@Composable
+private fun StatCard(value: String, label: String, modifier: Modifier = Modifier) {
+    Surface(shape = RoundedCornerShape(20.dp), color = CardColor, modifier = modifier) {
+        Column(Modifier.padding(14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(value, fontSize = 30.sp, fontWeight = FontWeight.Bold, color = Orange)
+            Text(label, fontSize = 13.sp, color = Color.LightGray)
+        }
+    }
+}
+
+@Composable
+private fun SectionTitle(text: String) {
+    Text(text, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+}
+
+@Composable
+private fun Choice(text: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    OutlinedButton(
+        onClick = onClick,
+        modifier = modifier.heightIn(min = 52.dp),
+        shape = RoundedCornerShape(16.dp),
+        colors = ButtonDefaults.outlinedButtonColors(
+            containerColor = if (selected) Orange else Color.Transparent,
+            contentColor = if (selected) DarkText else Color.White
+        )
+    ) { Text(text, textAlign = TextAlign.Center) }
+}
+
+@Composable
+private fun SettingSwitch(text: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(text, Modifier.weight(1f))
+        Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+@Composable
+private fun ExerciseInfo(ex: Exercise) {
+    Text(ex.name, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+    if (ex.advanced) Text("Для подготовленных", color = Mint, fontSize = 13.sp)
+    Illustration(ex.image, ex.pose, "Правильное положение тела")
+    Text("Исходное положение", color = Orange, fontSize = 18.sp)
+    Text(ex.start)
+    Text("Как выполнять и дышать", color = Orange, fontSize = 18.sp)
+    Text(ex.movement)
+    Text("Чего избегать", color = Orange, fontSize = 18.sp)
+    Text(ex.mistakes)
+    Text("Как облегчить", color = Mint, fontSize = 18.sp)
+    Text(ex.easy)
+}
+
+// Ищет картинку в res/drawable-nodpi по имени. Если картинки нет, рисует схему.
+@SuppressLint("DiscouragedApi")
+@Composable
+private fun Illustration(name: String, fallbackPose: String, caption: String) {
+    val context = LocalContext.current
+    val id = remember(name) { context.resources.getIdentifier(name, "drawable", context.packageName) }
+    if (id == 0) {
+        Pose(fallbackPose, caption)
+        return
+    }
+    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+        Image(
+            painter = painterResource(id),
+            contentDescription = caption,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(4f / 3f)
+                .clip(RoundedCornerShape(18.dp))
+        )
+        Text(caption, fontSize = 12.sp, color = Color.LightGray, modifier = Modifier.padding(top = 8.dp))
+    }
+}
+
+@Composable
+private fun Pose(pose: String, caption: String) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+        Canvas(
+            Modifier
+                .fillMaxWidth()
+                .height(165.dp)
+                .background(Color(0xFF171D27), RoundedCornerShape(18.dp))
+        ) {
+            val w = size.width
+            val h = size.height
+            fun p(x: Float, y: Float) = Offset(w * x, h * y)
+            fun limb(a: Offset, b: Offset) = drawLine(Mint, a, b, strokeWidth = 7.dp.toPx(), cap = StrokeCap.Round)
+            fun prop(a: Offset, b: Offset) = drawLine(Orange, a, b, strokeWidth = 5.dp.toPx(), cap = StrokeCap.Round)
+
+            drawLine(Color(0xFF465164), p(.08f, .88f), p(.92f, .88f), 2.dp.toPx())
+            val head: Offset
+            val neck: Offset
+            val hip: Offset
+            when (pose) {
+                "push" -> {
+                    head = p(.38f, .26f); neck = p(.43f, .39f); hip = p(.61f, .60f)
+                    limb(neck, p(.34f, .57f)); limb(p(.34f, .57f), p(.28f, .65f)); limb(hip, p(.80f, .87f))
+                    prop(p(.13f, .66f), p(.39f, .66f)); prop(p(.24f, .66f), p(.24f, .88f))
+                }
+                "squat" -> {
+                    head = p(.43f, .20f); neck = p(.46f, .34f); hip = p(.56f, .59f)
+                    limb(neck, p(.29f, .43f)); limb(hip, p(.37f, .69f)); limb(p(.37f, .69f), p(.43f, .87f))
+                    prop(p(.52f, .65f), p(.78f, .65f)); prop(p(.70f, .65f), p(.70f, .88f))
+                }
+                "row" -> {
+                    head = p(.38f, .47f); neck = p(.44f, .58f); hip = p(.65f, .73f)
+                    limb(neck, p(.40f, .25f)); limb(hip, p(.83f, .87f))
+                    prop(p(.25f, .24f), p(.54f, .24f)); prop(p(.28f, .24f), p(.28f, .88f))
+                }
+                "pull", "dip" -> {
+                    head = p(.50f, .30f); neck = p(.50f, .43f); hip = p(.50f, .67f)
+                    val y = if (pose == "pull") .14f else .52f
+                    limb(neck, p(.35f, y)); limb(neck, p(.65f, y))
+                    limb(hip, p(.44f, .85f)); limb(hip, p(.57f, .85f))
+                    prop(p(.26f, y), p(.74f, y))
+                }
+                "stand" -> {
+                    head = p(.50f, .16f); neck = p(.50f, .30f); hip = p(.50f, .59f)
+                    limb(neck, p(.37f, .56f)); limb(neck, p(.63f, .56f))
+                    limb(hip, p(.43f, .85f)); limb(hip, p(.57f, .85f))
+                }
+                else -> {
+                    head = p(.52f, .17f); neck = p(.50f, .32f); hip = p(.44f, .60f)
+                    limb(neck, p(.65f, .48f)); limb(neck, p(.35f, .44f))
+                    limb(hip, p(.62f, .70f)); limb(p(.62f, .70f), p(.69f, .87f))
+                    limb(hip, p(.32f, .72f)); limb(p(.32f, .72f), p(.20f, .83f))
+                    if (pose == "ski") {
+                        prop(p(.15f, .90f), p(.80f, .90f))
+                        drawLine(Orange, p(.65f, .48f), p(.79f, .85f), 2.dp.toPx())
+                    }
+                }
+            }
+            limb(neck, hip)
+            drawCircle(Orange, 11.dp.toPx(), head, style = Stroke(4.dp.toPx()))
+        }
+        Text(caption, fontSize = 12.sp, color = Color.LightGray, modifier = Modifier.padding(top = 8.dp))
+    }
+}
