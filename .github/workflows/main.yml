@@ -1,4 +1,3 @@
-
 name: ANTISKUF APK
 on:
   workflow_dispatch:
@@ -17,9 +16,14 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - run: unzip -o AntiskufAndroid_v06.zip
-      - run: gradle -p AntiskufAndroid assembleDebug
+      - name: Prepare project
+        run: unzip -o AntiskufAndroid_v061.zip
+      - name: Install Android SDK
+        run: sdkmanager "platforms;android-35"
+      - name: Build APK
+        run: gradle -p AntiskufAndroid assembleDebug --stacktrace --console=plain
       - uses: actions/upload-artifact@v4
         with:
           name: ANTISKUF-APK
           path: AntiskufAndroid/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
